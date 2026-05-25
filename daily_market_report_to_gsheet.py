@@ -374,6 +374,14 @@ def _latest_index_pack_strict(ticker: str, run_dt: datetime, label: str) -> dict
     }
 
 
+def _latest_index_pack_safe(ticker: str, run_dt: datetime, label: str) -> tuple[dict, str | None]:
+    try:
+        pack = _latest_index_pack_strict(ticker, run_dt, label)
+    except RuntimeError as exc:
+        return {}, str(exc)
+    return pack, None
+
+
 # ========= Sessions =========
 _SESSION = requests.Session()
 _SESSION.headers.update({"User-Agent": UA})
@@ -434,44 +442,45 @@ def _update_quotes_tab(svc, sheet_id: str, tab: str) -> None:
     now = _today_taipei()
     tw_t_dt, tw_p_dt = _resolve_tw_trade_dates(_SESSION, now)
     twii = _index_pack_for_dates(TICKER_TWII, tw_t_dt, tw_p_dt)
-    hsi = _latest_index_pack_strict(TICKER_HSI, now, "HK HSI")
+    hsi, hk_guard_error = _latest_index_pack_safe(TICKER_HSI, now, "HK HSI")
     if not twii:
         raise RuntimeError(
             f"TW date guard failed: {TICKER_TWII} has no exact rows for "
             f"{tw_t_dt.date()} / {tw_p_dt.date()}; skip writing quotes"
         )
-    if not hsi:
-        raise RuntimeError("HK date guard failed: HSI has no valid latest/previous rows; skip writing quotes")
 
     # turnovers
     tw_today_yi = twse_turnover_yi(_SESSION, tw_t_dt)
     tw_prev_yi  = twse_turnover_yi(_SESSION, tw_p_dt)
 
-    hk_today_yi, hk_prev_yi = hk_turnover_two_days(
-        hsi.get("t_date"),
-        hsi.get("p_date"),
-        session=_SESSION,
-        user_agent=UA,
-        debug_save=_debug_save,
-        to_float=_to_float,
-    )
+    hk_today_yi = None
+    hk_prev_yi = None
+    if hsi:
+        hk_today_yi, hk_prev_yi = hk_turnover_two_days(
+            hsi.get("t_date"),
+            hsi.get("p_date"),
+            session=_SESSION,
+            user_agent=UA,
+            debug_save=_debug_save,
+            to_float=_to_float,
+        )
 
-    # If HK prev is missing:
-    if hk_prev_yi is None:
-        if (not first_run) and (old_hk_today is not None):
-            # right-shift from last run
-            hk_prev_yi = _round2(old_hk_today)
-        else:
-            # first run => scan back to find a valid previous trading day
-            base_dt = (hsi.get("t_date").to_pydatetime() if isinstance(hsi.get("t_date"), pd.Timestamp) else _today_taipei())
-            hk_prev_yi = hk_turnover_scan_prev(
-                base_dt,
-                max_back_days=10,
-                session=_SESSION,
-                user_agent=UA,
-                debug_save=_debug_save,
-                to_float=_to_float,
-            )
+        # If HK prev is missing:
+        if hk_prev_yi is None:
+            if (not first_run) and (old_hk_today is not None):
+                # right-shift from last run
+                hk_prev_yi = _round2(old_hk_today)
+            else:
+                # first run => scan back to find a valid previous trading day
+                base_dt = (hsi.get("t_date").to_pydatetime() if isinstance(hsi.get("t_date"), pd.Timestamp) else _today_taipei())
+                hk_prev_yi = hk_turnover_scan_prev(
+                    base_dt,
+                    max_back_days=10,
+                    session=_SESSION,
+                    user_agent=UA,
+                    debug_save=_debug_save,
+                    to_float=_to_float,
+                )
 
     # TW stocks
     tw_codes = [code for _, code in tw_rows]
@@ -493,18 +502,23 @@ def _update_quotes_tab(svc, sheet_id: str, tab: str) -> None:
     # HK stocks via yfinance
     hk_codes = [code for _, code in hk_rows]
     hk_tickers = [f"{int(c):04d}.HK" for c in hk_codes]
-    hk_stock_map = fetch_hk_stock_map(
-        hk_tickers,
-        hist_one=hist_one,
-        last_two=last_two,
-        expected_today=hsi.get("t_date"),
-        expected_prev=hsi.get("p_date"),
-    )
-    hk_skipped_codes = [
-        code
-        for code, ticker in zip(hk_codes, hk_tickers)
-        if not hk_stock_map.get(ticker)
-    ]
+    hk_stock_map = {}
+    hk_skipped_codes = []
+    if hsi:
+        hk_stock_map = fetch_hk_stock_map(
+            hk_tickers,
+            hist_one=hist_one,
+            last_two=last_two,
+            expected_today=hsi.get("t_date"),
+            expected_prev=hsi.get("p_date"),
+        )
+        hk_skipped_codes = [
+            code
+            for code, ticker in zip(hk_codes, hk_tickers)
+            if not hk_stock_map.get(ticker)
+        ]
+    else:
+        hk_skipped_codes = hk_codes[:]
 
     # build updates
     updates = []
@@ -517,10 +531,11 @@ def _update_quotes_tab(svc, sheet_id: str, tab: str) -> None:
     updates.append((f"{tab_q}!H6", [[tw_today_yi]]))
     updates.append((f"{tab_q}!I6", [[tw_prev_yi]]))
 
-    updates.append((f"{tab_q}!D8", [[_round2(hsi.get("close"))]]))
-    updates.append((f"{tab_q}!E8", [[_round2(hsi.get("prev_close"))]]))
-    updates.append((f"{tab_q}!H8", [[hk_today_yi]]))
-    updates.append((f"{tab_q}!I8", [[hk_prev_yi]]))
+    if hsi:
+        updates.append((f"{tab_q}!D8", [[_round2(hsi.get("close"))]]))
+        updates.append((f"{tab_q}!E8", [[_round2(hsi.get("prev_close"))]]))
+        updates.append((f"{tab_q}!H8", [[hk_today_yi]]))
+        updates.append((f"{tab_q}!I8", [[hk_prev_yi]]))
 
     tw_updates, tw_missing_volume_codes = build_tw_stock_updates(
         tab_q,
@@ -530,16 +545,17 @@ def _update_quotes_tab(svc, sheet_id: str, tab: str) -> None:
         round_price=_round2,
     )
     updates.extend(tw_updates)
-    updates.extend(
-        build_hk_stock_updates(
-            tab_q,
-            hk_rows,
-            hk_tickers,
-            hk_stock_map,
-            round_price=_round3,
-            hk_hands_from_aastocks=lambda code: hk_hands_from_aastocks(code, user_agent=UA),
+    if hsi:
+        updates.extend(
+            build_hk_stock_updates(
+                tab_q,
+                hk_rows,
+                hk_tickers,
+                hk_stock_map,
+                round_price=_round3,
+                hk_hands_from_aastocks=lambda code: hk_hands_from_aastocks(code, user_agent=UA),
+            )
         )
-    )
 
 
     batch_update_values(svc, sheet_id, updates, value_input="USER_ENTERED")
@@ -550,6 +566,8 @@ def _update_quotes_tab(svc, sheet_id: str, tab: str) -> None:
     print(f"TWII turnover (today/prev, 億元): {tw_today_yi} / {tw_prev_yi}")
     print(f"HK turnover (today/prev, 億港幣): {hk_today_yi} / {hk_prev_yi}")
     print(f"first_run={first_run}")
+    if hk_guard_error:
+        print(f"港股日期防呆：{hk_guard_error}")
     if hk_skipped_codes:
         print(f"港股因日期或資料缺失略過清單：{','.join(hk_skipped_codes)}")
     else:
