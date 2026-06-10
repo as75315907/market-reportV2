@@ -382,6 +382,29 @@ def _latest_index_pack_safe(ticker: str, run_dt: datetime, label: str) -> tuple[
     return pack, None
 
 
+def _latest_index_pack_fallback(ticker: str) -> dict:
+    try:
+        history = hist_one(ticker)
+    except Exception:
+        return {}
+    if history is None or history.empty or "Close" not in history.columns:
+        return {}
+
+    h = _normalize_history_index(history)
+    h = h[h["Close"].notna()]
+    if len(h) < 2:
+        return {}
+
+    today = h.iloc[-1]
+    prev = h.iloc[-2]
+    return {
+        "t_date": h.index[-1],
+        "p_date": h.index[-2],
+        "close": float(today.get("Close")),
+        "prev_close": float(prev.get("Close")),
+    }
+
+
 # ========= Sessions =========
 _SESSION = requests.Session()
 _SESSION.headers.update({"User-Agent": UA})
@@ -442,12 +465,24 @@ def _update_quotes_tab(svc, sheet_id: str, tab: str) -> None:
     now = _today_taipei()
     tw_t_dt, tw_p_dt = _resolve_tw_trade_dates(_SESSION, now)
     twii = _index_pack_for_dates(TICKER_TWII, tw_t_dt, tw_p_dt)
-    hsi, hk_guard_error = _latest_index_pack_safe(TICKER_HSI, now, "HK HSI")
+    twii_guard_note = None
     if not twii:
-        raise RuntimeError(
-            f"TW date guard failed: {TICKER_TWII} has no exact rows for "
-            f"{tw_t_dt.date()} / {tw_p_dt.date()}; skip writing quotes"
+        twii = _latest_index_pack_fallback(TICKER_TWII)
+        if not twii:
+            raise RuntimeError(
+                f"TW date guard failed: {TICKER_TWII} has no exact rows for "
+                f"{tw_t_dt.date()} / {tw_p_dt.date()}, and fallback latest rows are unavailable; skip writing quotes"
+            )
+        if twii.get("t_date") is None or twii["t_date"].date() != tw_t_dt.date():
+            raise RuntimeError(
+                f"TW date guard failed: {TICKER_TWII} latest row is {twii.get('t_date').date() if twii.get('t_date') is not None else 'N/A'} "
+                f"but turnover date is {tw_t_dt.date()}; skip writing quotes"
+            )
+        twii_guard_note = (
+            f"TWII exact-date rows missing, used fallback latest rows: "
+            f"{twii.get('t_date').date()} / {twii.get('p_date').date()}"
         )
+    hsi, hk_guard_error = _latest_index_pack_safe(TICKER_HSI, now, "HK HSI")
 
     # turnovers
     tw_today_yi = twse_turnover_yi(_SESSION, tw_t_dt)
@@ -566,6 +601,8 @@ def _update_quotes_tab(svc, sheet_id: str, tab: str) -> None:
     print(f"TWII turnover (today/prev, 億元): {tw_today_yi} / {tw_prev_yi}")
     print(f"HK turnover (today/prev, 億港幣): {hk_today_yi} / {hk_prev_yi}")
     print(f"first_run={first_run}")
+    if twii_guard_note:
+        print(f"台股指數日期回退：{twii_guard_note}")
     if hk_guard_error:
         print(f"港股日期防呆：{hk_guard_error}")
     if hk_skipped_codes:
