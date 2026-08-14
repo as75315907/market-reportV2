@@ -239,6 +239,9 @@ def _parse_sheet_datetime(date_value, time_value=None) -> datetime | None:
             "%Y-%m-%d %H:%M:%S",
             "%Y-%m-%d %H:%M",
             "%Y-%m-%d",
+            "%Y/%m/%d %H:%M:%S",
+            "%Y/%m/%d %H:%M",
+            "%Y/%m/%d",
         ):
             try:
                 return datetime.strptime(text, fmt)
